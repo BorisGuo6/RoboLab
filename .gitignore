@@ -1,44 +1,102 @@
-__pycache__
-*.pyc
-.vscode/*
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
 *.egg-info/
-*.log
-*.hdf5
-**/build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.ipynb_checkpoints/
+.coverage
+.coverage.*
+htmlcov/
+build/
+dist/
+**/install/
+
+# Virtual environments and local configuration
+.venv/
+venv/
+env/
+ENV/
+.env
+.env.*
+!.env.example
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.code-workspace
+pyrightconfig.json
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
 *.thumbs/
-*log/*
-**/install/**
-**/not_used/**
-**/old/**
-**NOT_USED.py
-**OLD.py
-.venv
+
+# Logs and runtime state
+*.log
+*.pid
+*.pid.lock
+*.tmp
+*.temp
+logs/
+
+# Debug artifacts, except reusable debug utilities
 debug/*
 !debug/scripts/
 !debug/scripts/**
 !debug/container_hulls/
 !debug/container_hulls/**
-docker-cache/
+**/not_used/
+**/old/
+**NOT_USED.py
+**OLD.py
 
-# Documentation
+# Generated documentation
 docs/superpowers/
 **/_source/
 **/_api/
 **/_build/
-public/*
-docs/doxygen/html/*
-docs/doxygen/xml/*
+public/
+docs/doxygen/html/
+docs/doxygen/xml/
 
-# Data
+# Simulation data, rollouts, dashboards, and generated media
 **/data/
 **/output/
-videos/
-*.code-workspace
-pyrightconfig.json
+/output*/
+/run_logs/
+/videos/
+*.hdf5
+*.h5
 
-# Claude Code — local/runtime only
+# Models, downloaded artifacts, and package caches
+/hf-cache/
+/models/
+/wheels/
+*.safetensors
+*.ckpt
+*.pth
+*.pt
+*.onnx
+*.engine
+*.whl
+*.incomplete
+.cache/
+docker-cache/
+
+# Local dependency checkouts
+/IsaacLab/
+/cosmos-framework/
+/xuningy-openpi/
+
+# Claude Code local/runtime state
 .claude/settings.local.json
 .claude/worktrees/
 .claude/scheduled_tasks.lock
-.claude/agents
-.claude/commands
+.claude/agents/
+.claude/commands/
