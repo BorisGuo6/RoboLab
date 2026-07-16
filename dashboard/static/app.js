@@ -315,6 +315,13 @@ function badge(success) {
   return el('span', { class: `chip ${success ? 'success' : 'fail'}` }, success ? 'success' : 'fail');
 }
 
+function episodeBadge(ep) {
+  if (ep && typeof ep.reason === 'string' && ep.reason.startsWith('pending ')) {
+    return el('span', { class: 'chip', title: ep.reason }, 'pending');
+  }
+  return badge(ep && ep.success);
+}
+
 function chip(text) { return el('span', { class: 'chip' }, text); }
 
 function bar(rate) {
@@ -1801,7 +1808,7 @@ function buildEpisodeCard(runId, task, ep) {
     previewBlock,
     el('div', { class: 'p-2 flex items-center justify-between' },
       el('div', { class: 'text-xs' }, `run ${ep.run_index} · env ${ep.env_id}`),
-      badge(ep.success)));
+      episodeBadge(ep)));
 }
 
 // ---- episode view -----------------------------------------------------------
@@ -1831,7 +1838,7 @@ async function renderEpisode(runId, task, envId, runIndex) {
     epLabel);
   const header = el('div', { class: 'flex items-start gap-3 flex-wrap mb-4' },
     epChip,
-    badge(ep.success),
+    episodeBadge(ep),
     chip(`${ep.episode_step} steps`),
     chip(fmtSec(ep.duration)),
     ep.instruction_type ? chip(`instr: ${ep.instruction_type}`) : null,
@@ -2106,8 +2113,32 @@ function seekAll(videos, time_s) {
 
 // ---- episode tabs ---------------------------------------------------------
 
+function appendFrameSequence(host, runId, task, envId, runIndex, ep) {
+  const vids = ep.videos || [];
+  if (!vids.length) return;
+  const cam = vids.find((v) => v.name === 'viewport') || vids[0];
+  const url = `/api/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(task)}/episodes/${envId}/run/${runIndex}/frames?name=${encodeURIComponent(cam.name)}`;
+  const frameHost = el('div', { class: 'frame-sequence mb-5' },
+    el('div', { class: 'cam-tile-label mb-2' },
+      el('span', { class: 'dot' }),
+      `Frame sequence · ${cam.name}`));
+  const img = el('img', {
+    src: url,
+    class: 'frame-sequence-img',
+    loading: 'lazy',
+    alt: `${task} frame sequence`,
+  });
+  img.onerror = () => {
+    frameHost.remove();
+  };
+  frameHost.appendChild(img);
+  host.appendChild(frameHost);
+}
+
 async function renderTabStatistics(host, runId, task, envId, runIndex, ep) {
   host.innerHTML = '';
+
+  appendFrameSequence(host, runId, task, envId, runIndex, ep);
 
   // Events strip + list at the top of the Episode tab, so it lives next to
   // the time-series charts it's most naturally read against. The cam videos

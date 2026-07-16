@@ -35,7 +35,11 @@ from policies.cosmos3.client import Cosmos3Client
 from robolab.registrations.droid.auto_env_registrations_jointpos import auto_register_droid_envs
 from robolab.registrations.droid.camera_presets import WRIST_LEFT_RIGHT_HEAD
 
-auto_register_droid_envs(task=args_cli.task, cameras=WRIST_LEFT_RIGHT_HEAD)
+auto_register_droid_envs(
+    task=args_cli.task,
+    cameras=WRIST_LEFT_RIGHT_HEAD,
+    include_viewport_camera=args_cli.video_mode in ("all", "viewport"),
+)
 
 
 def make_client(args: argparse.Namespace) -> Cosmos3Client:

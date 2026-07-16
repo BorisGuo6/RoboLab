@@ -352,6 +352,44 @@ class WorldState:
     #########################################################
     # Bodies
     #########################################################
+    @staticmethod
+    def _is_xform_prim_like(body) -> bool:
+        return isinstance(body, XFormPrim) or hasattr(body, "get_world_poses")
+
+    @staticmethod
+    def _get_xform_prim_count(body) -> int:
+        prim_paths = getattr(body, "_prim_paths", None) or getattr(body, "prim_paths", None)
+        if prim_paths is not None:
+            return len(prim_paths)
+        prims = getattr(body, "prims", None)
+        if prims is not None:
+            return len(prims)
+        return int(getattr(body, "count", 1))
+
+    @staticmethod
+    def _get_xform_world_poses(body, indices=None):
+        if indices is None:
+            return body.get_world_poses()
+        try:
+            return body.get_world_poses(indices=indices)
+        except TypeError:
+            positions, orientations = body.get_world_poses()
+            return positions[indices], orientations[indices]
+
+    def _get_xform_pose_from_usd(self, body_name: str, env_id: int, is_relative: bool = True):
+        prim = self._get_prim(body_name, env_id=env_id)
+        xform_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+        world_xform = xform_cache.GetLocalToWorldTransform(prim)
+
+        trans = world_xform.ExtractTranslation()
+        rot = world_xform.ExtractRotation().GetQuat()
+        pos = torch.tensor([trans[0], trans[1], trans[2]], dtype=torch.float32, device=self.env.device)
+        imag = rot.GetImaginary()
+        quat = torch.tensor([rot.GetReal(), imag[0], imag[1], imag[2]], dtype=torch.float32, device=self.env.device)
+        if is_relative:
+            pos = pos - self.env.scene.env_origins[env_id]
+        return pos, quat
+
     def _get_prim(self, body_name: str, env_id: int = 0) -> Usd.Prim:
         """Get USD prim for a body in a specific env. Used internally for init-time
         geometry caching and visualization. Not called per-step."""
@@ -359,6 +397,18 @@ class WorldState:
         if isinstance(body, XFormPrim):
             idx = min(env_id, len(body.prims) - 1)
             return body.prims[idx]
+        if hasattr(body, "prims"):
+            prims = body.prims
+            idx = min(env_id, len(prims) - 1)
+            return prims[idx]
+        prim_paths = getattr(body, "_prim_paths", None) or getattr(body, "prim_paths", None)
+        if prim_paths:
+            from omni.usd import get_context
+
+            idx = min(env_id, len(prim_paths) - 1)
+            prim = get_context().get_stage().GetPrimAtPath(str(prim_paths[idx]))
+            if prim.IsValid():
+                return prim
         prim_path = body.cfg.prim_path
         env_id_str = "env_" + str(env_id)
         prims = sim_utils.find_matching_prims(prim_path)
@@ -386,58 +436,74 @@ class WorldState:
                 quat = body.data.root_quat_w.clone().detach()  # (N, 4)
                 if is_relative:
                     pos = pos - self.env.scene.env_origins  # (N, 3)
-        elif isinstance(body, XFormPrim):
-            num_prims = len(body._prim_paths) if hasattr(body, '_prim_paths') else body.count
+        elif self._is_xform_prim_like(body):
+            num_prims = self._get_xform_prim_count(body)
             if env_id is not None:
                 # Clamp index — static extras may have fewer prims than envs
                 idx = min(env_id, num_prims - 1)
-                positions, orientations = body.get_world_poses(indices=[idx])
-                pos = positions[0]
-                quat = orientations[0]
-                if not isinstance(pos, torch.Tensor):
-                    pos = torch.tensor(pos, dtype=torch.float32, device=self.env.device)
-                    quat = torch.tensor(quat, dtype=torch.float32, device=self.env.device)
-                else:
-                    pos = pos.clone().detach()
-                    quat = quat.clone().detach()
-                if is_relative:
-                    pos = pos - self.env.scene.env_origins[env_id]
+                try:
+                    positions, orientations = self._get_xform_world_poses(body, indices=[idx])
+                    pos = positions[0]
+                    quat = orientations[0]
+                    if not isinstance(pos, torch.Tensor):
+                        pos = torch.tensor(pos, dtype=torch.float32, device=self.env.device)
+                        quat = torch.tensor(quat, dtype=torch.float32, device=self.env.device)
+                    else:
+                        pos = pos.clone().detach()
+                        quat = quat.clone().detach()
+                    if is_relative:
+                        pos = pos - self.env.scene.env_origins[env_id]
+                except Exception:
+                    pos, quat = self._get_xform_pose_from_usd(body_name, idx, is_relative=is_relative)
             else:
                 # XFormPrim — get all available poses then map to envs.
                 # Static extras may have fewer prims than num_envs (e.g., shelf).
                 # In that case, compute relative pose from prim 0 and replicate.
-                positions, orientations = body.get_world_poses()
-                if num_prims >= self.env.num_envs:
-                    # One prim per env — straightforward
-                    all_pos, all_quat = [], []
-                    for i in range(self.env.num_envs):
-                        p = positions[i]
-                        q = orientations[i]
-                        if not isinstance(p, torch.Tensor):
-                            p = torch.tensor(p, dtype=torch.float32, device=self.env.device)
-                            q = torch.tensor(q, dtype=torch.float32, device=self.env.device)
-                        else:
-                            p = p.clone().detach()
-                            q = q.clone().detach()
-                        if is_relative:
-                            p = p - self.env.scene.env_origins[i]
-                        all_pos.append(p)
-                        all_quat.append(q)
-                    pos = torch.stack(all_pos)  # (N, 3)
-                    quat = torch.stack(all_quat)  # (N, 4)
-                else:
-                    # Fewer prims than envs — static object, same relative pose in all envs
-                    p0 = positions[0]
-                    q0 = orientations[0]
-                    if not isinstance(p0, torch.Tensor):
-                        p0 = torch.tensor(p0, dtype=torch.float32, device=self.env.device)
-                        q0 = torch.tensor(q0, dtype=torch.float32, device=self.env.device)
+                try:
+                    positions, orientations = self._get_xform_world_poses(body)
+                    if num_prims >= self.env.num_envs:
+                        # One prim per env — straightforward
+                        all_pos, all_quat = [], []
+                        for i in range(self.env.num_envs):
+                            p = positions[i]
+                            q = orientations[i]
+                            if not isinstance(p, torch.Tensor):
+                                p = torch.tensor(p, dtype=torch.float32, device=self.env.device)
+                                q = torch.tensor(q, dtype=torch.float32, device=self.env.device)
+                            else:
+                                p = p.clone().detach()
+                                q = q.clone().detach()
+                            if is_relative:
+                                p = p - self.env.scene.env_origins[i]
+                            all_pos.append(p)
+                            all_quat.append(q)
+                        pos = torch.stack(all_pos)  # (N, 3)
+                        quat = torch.stack(all_quat)  # (N, 4)
                     else:
-                        p0 = p0.clone().detach()
-                        q0 = q0.clone().detach()
-                    rel_pos = p0 - self.env.scene.env_origins[0] if is_relative else p0
-                    pos = rel_pos.unsqueeze(0).expand(self.env.num_envs, -1).clone()  # (N, 3)
-                    quat = q0.unsqueeze(0).expand(self.env.num_envs, -1).clone()  # (N, 4)
+                        # Fewer prims than envs — static object, same relative pose in all envs
+                        p0 = positions[0]
+                        q0 = orientations[0]
+                        if not isinstance(p0, torch.Tensor):
+                            p0 = torch.tensor(p0, dtype=torch.float32, device=self.env.device)
+                            q0 = torch.tensor(q0, dtype=torch.float32, device=self.env.device)
+                        else:
+                            p0 = p0.clone().detach()
+                            q0 = q0.clone().detach()
+                        rel_pos = p0 - self.env.scene.env_origins[0] if is_relative else p0
+                        pos = rel_pos.unsqueeze(0).expand(self.env.num_envs, -1).clone()  # (N, 3)
+                        quat = q0.unsqueeze(0).expand(self.env.num_envs, -1).clone()  # (N, 4)
+                except Exception:
+                    if num_prims >= self.env.num_envs:
+                        poses = [
+                            self._get_xform_pose_from_usd(body_name, i, is_relative=is_relative)
+                            for i in range(self.env.num_envs)
+                        ]
+                        pos = torch.stack([p for p, _ in poses])
+                        quat = torch.stack([q for _, q in poses])
+                    else:
+                        p0, q0 = self._get_xform_pose_from_usd(body_name, 0, is_relative=is_relative)
+                        pos = p0.unsqueeze(0).expand(self.env.num_envs, -1).clone()
+                        quat = q0.unsqueeze(0).expand(self.env.num_envs, -1).clone()
         else:
             raise ValueError(f"[WorldState] Object '{body_name}' is not a valid body")
 
@@ -455,7 +521,7 @@ class WorldState:
             env_id: None → (num_envs, 6), int → (6,)
         """
         body = self.get_body(body_name)
-        if isinstance(body, XFormPrim):
+        if self._is_xform_prim_like(body):
             if env_id is None:
                 return torch.zeros(self.env.num_envs, 6, dtype=torch.float32, device=self.env.device)
             return torch.zeros(6, dtype=torch.float32, device=self.env.device)

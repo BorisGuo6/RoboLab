@@ -88,6 +88,61 @@ def _event_severity(name: str) -> str:
     return "neutral"
 
 
+def _video_contact_sheet(video_path: Path, *, count: int = 12, cols: int = 4) -> Path:
+    """Create a small cached contact sheet for an episode video."""
+    import cv2
+
+    st = video_path.stat()
+    cache_dir = video_path.parent / ".frames"
+    cache_dir.mkdir(exist_ok=True)
+    out = cache_dir / f"{video_path.stem}_{st.st_size}_{int(st.st_mtime)}_{count}f.jpg"
+    if out.exists():
+        return out
+
+    cap = cv2.VideoCapture(str(video_path))
+    frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if frames <= 0:
+        cap.release()
+        raise HTTPException(status_code=404, detail="video has no readable frames")
+
+    idxs = [0] if frames == 1 else [round(i * (frames - 1) / (count - 1)) for i in range(count)]
+    thumbs = []
+    for idx in idxs:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, frame = cap.read()
+        if not ok:
+            continue
+        h, w = frame.shape[:2]
+        target_w = 320
+        target_h = max(1, round(h * target_w / max(w, 1)))
+        frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        cv2.putText(
+            frame,
+            f"{idx}/{frames}",
+            (8, 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        thumbs.append(frame)
+    cap.release()
+
+    if not thumbs:
+        raise HTTPException(status_code=404, detail="could not sample video frames")
+
+    rows = []
+    for start in range(0, len(thumbs), cols):
+        row = thumbs[start:start + cols]
+        while len(row) < cols:
+            row.append(row[-1].copy())
+        rows.append(cv2.hconcat(row))
+    sheet = cv2.vconcat(rows)
+    cv2.imwrite(str(out), sheet, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+    return out
+
+
 def create_app(initial_dir: Path | None = None, scenes_dir: Path | None = None) -> FastAPI:
     """Build the FastAPI app.
 
@@ -123,8 +178,9 @@ def create_app(initial_dir: Path | None = None, scenes_dir: Path | None = None) 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request):
         return templates.TemplateResponse(
+            request,
             "index.html",
-            {"request": request, "asset_version": _asset_version()},
+            {"asset_version": _asset_version()},
         )
 
     # ---- API: sources -------------------------------------------------------
@@ -377,6 +433,19 @@ def create_app(initial_dir: Path | None = None, scenes_dir: Path | None = None) 
         if ep is None or not ep.last_frame_path:
             raise HTTPException(status_code=404, detail="no thumbnail")
         return FileResponse(ep.last_frame_path, media_type="image/png")
+
+    @app.get("/api/runs/{run_id}/tasks/{task}/episodes/{env_id}/run/{run_index}/frames")
+    def episode_frames(run_id: str, task: str, env_id: int, run_index: int, name: str | None = None):
+        ep = loader.get_episode(run_id, task, env_id, run_index)
+        if ep is None or not ep.videos:
+            raise HTTPException(status_code=404, detail="no video for episode")
+        if name:
+            match = next((v for v in ep.videos if v.name == name), None)
+            if match is None:
+                raise HTTPException(status_code=404, detail=f"no camera named {name!r}")
+        else:
+            match = next((v for v in ep.videos if v.name == "viewport"), None) or ep.videos[0]
+        return FileResponse(_video_contact_sheet(Path(match.path)), media_type="image/jpeg")
 
     @app.get("/api/runs/{run_id}/tasks/{task}/episodes/{env_id}/run/{run_index}/events")
     def episode_events_route(run_id: str, task: str, env_id: int, run_index: int):

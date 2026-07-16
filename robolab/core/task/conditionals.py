@@ -128,6 +128,89 @@ def object_in_contact(
         print(f"object_in_contact: {object1} and {object2} in contact (logical={logical}) -> {result}")
     return result
 
+
+def _gripper_bbox_contact(env, object: str, gripper_name: str = "gripper", env_id: int | None = None, tolerance: float = 0.015):
+    """Geometric fallback for gripper contact when filtered PhysX contact reports no force."""
+    gripper_cfg = getattr(env.cfg, "contact_gripper", {}) or {}
+    gripper_path = gripper_cfg.get(gripper_name)
+    if not gripper_path:
+        if env_id is None:
+            return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        return False
+
+    def check_one(eid: int) -> bool:
+        try:
+            from pxr import Usd, UsdGeom
+            import omni.usd
+
+            world = get_world(env)
+            corners, _ = world.get_bbox(object, env_id=eid)
+            obj_corners = torch.tensor([[float(c[0]), float(c[1]), float(c[2])] for c in corners], device=env.device)
+            obj_min = obj_corners.min(dim=0).values
+            obj_max = obj_corners.max(dim=0).values
+
+            env_ns = f"/World/envs/env_{eid}"
+            base_path = gripper_path.replace("{ENV_REGEX_NS}", env_ns)
+            base_path = base_path.replace("/World/envs/env_.*/", f"{env_ns}/")
+            stage = omni.usd.get_context().get_stage()
+            bbox_cache = UsdGeom.BBoxCache(
+                Usd.TimeCode.Default(),
+                [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy],
+            )
+            candidate_paths = [
+                f"{base_path}/Defeatured_2F_85_PAD_OPEN_fingertipsstep_01",
+                f"{base_path}/Defeatured_2F_85_PAD_OPEN_finger4step_01",
+                base_path,
+            ]
+            origin = env.scene.env_origins[eid]
+            for prim_path in candidate_paths:
+                prim = stage.GetPrimAtPath(prim_path)
+                if not prim.IsValid():
+                    continue
+                aligned = bbox_cache.ComputeWorldBound(prim).ComputeAlignedRange()
+                min_pt = aligned.GetMin()
+                max_pt = aligned.GetMax()
+                grip_min = torch.tensor([float(min_pt[0]), float(min_pt[1]), float(min_pt[2])], device=env.device) - origin
+                grip_max = torch.tensor([float(max_pt[0]), float(max_pt[1]), float(max_pt[2])], device=env.device) - origin
+                overlaps = torch.all((obj_min <= grip_max + tolerance) & (obj_max >= grip_min - tolerance))
+                if bool(overlaps.item()):
+                    return True
+        except Exception:
+            return False
+        return False
+
+    if env_id is not None:
+        return check_one(env_id)
+
+    return torch.tensor([check_one(eid) for eid in range(env.num_envs)], dtype=torch.bool, device=env.device)
+
+
+def _or(a, b):
+    """Logical OR that works for both bool and Tensor."""
+    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+        return a | b
+    return a or b
+
+
+def _geometric_surface_support(env, object: str, surface: str, tolerance: float = 0.01, env_id: int | None = None):
+    """Fallback for surface support when filtered contact force is unavailable."""
+    world = get_world(env)
+    footprint = centroid_in_footprint(world, object, surface, tolerance=tolerance, env_id=env_id)
+
+    obj_corners, _ = world.get_bbox(object, env_id=env_id)
+    surface_corners, _ = world.get_bbox(surface, env_id=env_id)
+    if env_id is not None:
+        obj_min_z = min(float(c[2]) for c in obj_corners)
+        surface_max_z = max(float(c[2]) for c in surface_corners)
+        vertical = surface_max_z - 0.05 <= obj_min_z <= surface_max_z + 0.025
+        return bool(footprint and vertical)
+
+    obj_min_z = obj_corners[:, :, 2].min(dim=1).values
+    surface_max_z = surface_corners[:, :, 2].max(dim=1).values
+    vertical = (obj_min_z >= surface_max_z - 0.05) & (obj_min_z <= surface_max_z + 0.025)
+    return footprint & vertical
+
+
 @atomic
 def object_grabbed(
     env,
@@ -138,6 +221,9 @@ def object_grabbed(
     """Check if an object is currently being grabbed by the gripper (in contact with gripper)."""
     world = get_world(env)
     result = in_contact(world, object, gripper_name, env_id=env_id)
+    if gripper_name == "gripper":
+        fallback = _gripper_bbox_contact(env, object, gripper_name=gripper_name, env_id=env_id)
+        result = result | fallback if isinstance(result, torch.Tensor) else bool(result or fallback)
     if robolab.constants.DEBUG:
         print(f"object_grabbed: '{object}' in contact with '{gripper_name}' -> {result}")
     return result
@@ -253,8 +339,9 @@ def object_on_top(
         all-corners-above-top rule too brittle.
     """
     def condition(world, obj, env_id=None):
-        result = world.is_supported_on_surface(obj, reference_object, env_id=env_id)
-        result = _and(result, centroid_in_footprint(
+        supported = world.is_supported_on_surface(obj, reference_object, env_id=env_id)
+        supported = _or(supported, _geometric_surface_support(env, obj, reference_object, tolerance=tolerance, env_id=env_id))
+        result = _and(supported, centroid_in_footprint(
             world, obj, reference_object, tolerance=tolerance, env_id=env_id
         ))
         if require_contact_with is not None:
@@ -886,9 +973,11 @@ def object_outside_of_and_on_surface(
     (frac_inside < 0.5) for the container check; surface support unchanged.
     """
     def condition(world, obj, env_id=None):
+        supported = world.is_supported_on_surface(obj, surface, env_id=env_id)
+        supported = _or(supported, _geometric_surface_support(env, obj, surface, tolerance=tolerance, env_id=env_id))
         result = _and(
             _not(in_opentop_container(world, obj, container, tolerance, env_id=env_id)),
-            world.is_supported_on_surface(obj, surface, env_id=env_id)
+            supported,
         )
         if require_gripper_detached:
             result = _and(result, _not(in_contact(world, obj, gripper_name, env_id=env_id)))

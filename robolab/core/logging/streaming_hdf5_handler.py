@@ -386,7 +386,7 @@ class StreamingHDF5DatasetFileHandler(DatasetFileHandlerBase):
                     key_group, sub_key, sub_value, datasets_cache
                 )
         else:
-            np_data = value.cpu().numpy()
+            np_data = StreamingHDF5DatasetFileHandler._to_numpy(value)
             cache_key = f"{group.name}/{key}"
 
             if cache_key in datasets_cache:
@@ -405,6 +405,69 @@ class StreamingHDF5DatasetFileHandler(DatasetFileHandlerBase):
                     compression="gzip"
                 )
                 datasets_cache[cache_key] = dataset
+
+    @staticmethod
+    def _to_numpy(value):
+        """Convert recorder leaves to HDF5-writable arrays with a time axis."""
+        if isinstance(value, torch.Tensor):
+            np_data = value.detach().cpu().numpy()
+        elif isinstance(value, np.ndarray):
+            np_data = value
+        elif isinstance(value, (list, tuple)):
+            converted = [StreamingHDF5DatasetFileHandler._json_safe(v) for v in value]
+            try:
+                np_data = np.asarray(converted)
+            except ValueError:
+                np_data = np.asarray(
+                    [json.dumps(v) for v in converted],
+                    dtype=h5py.string_dtype(encoding="utf-8"),
+                )
+
+            if np_data.dtype == object:
+                np_data = np.asarray(
+                    [json.dumps(v) for v in converted],
+                    dtype=h5py.string_dtype(encoding="utf-8"),
+                )
+        elif isinstance(value, bytes):
+            np_data = np.asarray(
+                [value.decode("utf-8", errors="replace")],
+                dtype=h5py.string_dtype(encoding="utf-8"),
+            )
+        elif isinstance(value, str):
+            np_data = np.asarray([value], dtype=h5py.string_dtype(encoding="utf-8"))
+        elif value is None:
+            np_data = np.asarray([""], dtype=h5py.string_dtype(encoding="utf-8"))
+        else:
+            np_data = np.asarray(value)
+
+        if np_data.ndim == 0:
+            np_data = np_data.reshape(1)
+        if np_data.dtype.kind in {"U", "S"}:
+            np_data = np.asarray(
+                np_data.astype(str),
+                dtype=h5py.string_dtype(encoding="utf-8"),
+            )
+        return np_data
+
+    @staticmethod
+    def _json_safe(value):
+        """Make nested non-array values serializable for ragged HDF5 fallbacks."""
+        if isinstance(value, torch.Tensor):
+            return value.detach().cpu().numpy().tolist()
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        if isinstance(value, dict):
+            return {
+                k: StreamingHDF5DatasetFileHandler._json_safe(v)
+                for k, v in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [StreamingHDF5DatasetFileHandler._json_safe(v) for v in value]
+        return value
 
     def _raise_if_not_initialized(self):
         if self._hdf5_file_stream is None:

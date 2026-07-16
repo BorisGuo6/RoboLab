@@ -57,6 +57,7 @@ auto_register_droid_envs(
     task=args_cli.task,
     randomize_background=args_cli.randomize_background,
     background_seed=args_cli.background_seed,
+    include_viewport_camera=args_cli.video_mode in ("all", "viewport"),
 )
 
 

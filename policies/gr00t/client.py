@@ -13,25 +13,21 @@ from robolab.eval.base_client import InferenceClient
 
 # GR00T policy resolution
 RESOLUTION = (180, 320)
+ZMQ_TIMEOUT_MS = 600_000
 
 
-def quat_to_euler_xyz(quat: np.ndarray) -> np.ndarray:
-    """Convert quaternion (w, x, y, z) to Euler angles (roll, pitch, yaw) in XYZ convention."""
+def quat_to_rot6d(quat: np.ndarray) -> np.ndarray:
+    """Convert quaternion (w, x, y, z) to a 6D rotation representation."""
     w, x, y, z = quat[..., 0], quat[..., 1], quat[..., 2], quat[..., 3]
 
-    sinr_cosp = 2.0 * (w * x + y * z)
-    cosr_cosp = 1.0 - 2.0 * (x * x + y * y)
-    roll = np.arctan2(sinr_cosp, cosr_cosp)
+    r00 = 1.0 - 2.0 * (y * y + z * z)
+    r01 = 2.0 * (x * y - z * w)
+    r10 = 2.0 * (x * y + z * w)
+    r11 = 1.0 - 2.0 * (x * x + z * z)
+    r20 = 2.0 * (x * z - y * w)
+    r21 = 2.0 * (y * z + x * w)
 
-    sinp = 2.0 * (w * y - z * x)
-    sinp = np.clip(sinp, -1.0, 1.0)
-    pitch = np.arcsin(sinp)
-
-    siny_cosp = 2.0 * (w * z + x * y)
-    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
-    yaw = np.arctan2(siny_cosp, cosy_cosp)
-
-    return np.stack([roll, pitch, yaw], axis=-1)
+    return np.stack([r00, r10, r20, r01, r11, r21], axis=-1).astype(np.float32)
 
 
 # ==============================================================================
@@ -54,6 +50,13 @@ class _MsgSerializer:
     def _decode(obj):
         if isinstance(obj, dict) and "__ndarray_class__" in obj:
             return np.load(io.BytesIO(obj["as_npy"]), allow_pickle=False)
+        if isinstance(obj, dict):
+            nd_marker = obj.get(b"nd", obj.get("nd"))
+            if nd_marker is True:
+                dtype = np.dtype(obj.get(b"type", obj.get("type")))
+                shape = tuple(obj.get(b"shape", obj.get("shape")))
+                data = obj.get(b"data", obj.get("data"))
+                return np.frombuffer(data, dtype=dtype).reshape(shape).copy()
         return obj
 
     @staticmethod
@@ -79,6 +82,9 @@ class GR00TPolicyClient:
         self.port = port
         self.api_token = api_token
         self.socket = self.context.socket(zmq.REQ)
+        self.socket.setsockopt(zmq.SNDTIMEO, ZMQ_TIMEOUT_MS)
+        self.socket.setsockopt(zmq.RCVTIMEO, ZMQ_TIMEOUT_MS)
+        self.socket.setsockopt(zmq.LINGER, 0)
         self.socket.connect(f"tcp://{self.host}:{self.port}")
 
     def get_action(self, observation: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -195,15 +201,14 @@ class GR00TDroidJointposClient(InferenceClient):
 
         eef_position = robot_state["ee_pos"][env_id].clone().detach().cpu().numpy()
         eef_quat = robot_state["ee_quat"][env_id].clone().detach().cpu().numpy()
-        eef_euler = quat_to_euler_xyz(eef_quat)
+        eef_9d = np.concatenate([eef_position.astype(np.float32), quat_to_rot6d(eef_quat)], axis=-1)
 
         return {
             "external_image": external_image,
             "wrist_image": wrist_image,
             "joint_position": joint_position,
             "gripper_position": gripper_position,
-            "eef_position": eef_position,
-            "eef_euler": eef_euler,
+            "eef_9d": eef_9d,
         }
 
     def _pack_request(self, extracted_obs: dict, instruction: str) -> dict:
@@ -212,8 +217,7 @@ class GR00TDroidJointposClient(InferenceClient):
         return {
             "video.exterior_image_1_left": ext_image[None, None, ...],  # [1, 1, H, W, C]
             "video.wrist_image_left": wrist_image[None, None, ...],  # [1, 1, H, W, C]
-            "state.eef_position": extracted_obs["eef_position"][None, None, ...],  # [1, 1, 3]
-            "state.eef_rotation": extracted_obs["eef_euler"][None, None, ...],  # [1, 1, 3]
+            "state.eef_9d": extracted_obs["eef_9d"][None, None, ...].astype(np.float32),
             "state.joint_position": extracted_obs["joint_position"][None, None, ...].astype(np.float32),
             "state.gripper_position": extracted_obs["gripper_position"][None, None, ...].astype(np.float32),
             "annotation.language.language_instruction": [instruction],

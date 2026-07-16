@@ -13,6 +13,7 @@ we fall back to those.
 """
 
 import functools
+import json
 import math
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -204,12 +205,16 @@ class LocalLoader:
 
     def _run_meta(self, run_dir: Path, source: Path, used_ids: set[str]) -> RunMeta | None:
         eps = self._load_run_episodes(run_dir)
+        synthetic_eps: list[EpisodeRow] = []
         if not eps:
             task_dirs = [d for d in run_dir.iterdir() if d.is_dir() and self._looks_like_task_dir(d)]
             if not task_dirs:
                 return None
-        policy = next((e.policy for e in eps if e.policy), None)
+            for d in task_dirs:
+                synthetic_eps.extend(self._synthetic_media_episodes(d, d.name))
+        policy = next((e.policy for e in eps if e.policy), None) or self._infer_policy(run_dir.name)
         success = sum(1 for e in eps if e.success)
+        episode_count = len(eps) if eps else len(synthetic_eps)
         run_id = run_dir.name
         if run_id in used_ids:
             run_id = f"{source.name}/{run_dir.name}"
@@ -219,14 +224,21 @@ class LocalLoader:
             source=str(source),
             policy=policy,
             num_tasks=len({e.task for e in eps}) if eps else len([d for d in run_dir.iterdir() if d.is_dir()]),
-            num_episodes=len(eps),
+            num_episodes=episode_count,
             num_success=success,
-            success_rate=(success / len(eps)) if eps else 0.0,
+            success_rate=(success / episode_count) if episode_count else 0.0,
         )
 
     @staticmethod
     def _looks_like_task_dir(d: Path) -> bool:
-        return (d / "data.hdf5").exists() or (d / "env_cfg.json").exists() or any(d.glob("log_*.json"))
+        return (d / "data.hdf5").exists() or (d / "env_cfg.json").exists() or any(d.glob("log_*.json")) or any(d.glob("*.mp4"))
+
+    @staticmethod
+    def _infer_policy(run_name: str) -> str | None:
+        for policy in ("cosmos3", "dreamzero", "gr00t", "pi05", "pi0_fast", "pi0", "paligemma_fast", "paligemma"):
+            if policy in run_name:
+                return policy
+        return None
 
     # ---- tasks ---------------------------------------------------------------
 
@@ -238,11 +250,14 @@ class LocalLoader:
             summaries = []
             for d in sorted(run_dir.iterdir()):
                 if d.is_dir() and self._looks_like_task_dir(d):
-                    summaries.append(TaskSummary(task=d.name, num_episodes=0, num_success=0, success_rate=0.0,
+                    pending = self._synthetic_media_episodes(d, d.name)
+                    n = len(pending)
+                    instr = next((e.instruction for e in pending if e.instruction), None)
+                    summaries.append(TaskSummary(task=d.name, num_episodes=n, num_success=0, success_rate=0.0,
                                                  sr_lcb=0.0, sr_ucb=1.0,
                                                  mean_score=None, score_std=None, score_n=0,
                                                  score_lcb=None, score_ucb=None,
-                                                 mean_duration=0.0, instruction=None))
+                                                 mean_duration=0.0, instruction=instr))
             return summaries
 
         groups: dict[str, list[EpisodeRow]] = defaultdict(list)
@@ -286,6 +301,8 @@ class LocalLoader:
         run_dir = self._run_dir(run_id)
         eps = [e for e in self._load_run_episodes(run_dir) if e.task == task]
         task_dir = run_dir / task
+        if not eps:
+            return self._synthetic_media_episodes(task_dir, task)
         # an episode has hdf5 if EITHER data.hdf5 has episodes, OR a matching
         # run_<run_idx>.hdf5 exists with episodes.
         data_has = self._hdf5_has_episodes(task_dir / "data.hdf5")
@@ -298,6 +315,44 @@ class LocalLoader:
             has_hdf5_eps = data_has or per_run_has.get(e.run_index, False)
             self._attach_media(task_dir, e, has_hdf5_eps=has_hdf5_eps)
         return eps
+
+    def _synthetic_media_episodes(self, task_dir: Path, task: str) -> list[EpisodeRow]:
+        """Expose in-progress media before episode_results.jsonl is written.
+
+        Long rollouts can write mp4 files well before the final JSONL row lands.
+        The synthetic row is only used when canonical episode data is absent; as
+        soon as the real result exists, `_load_run_episodes` wins.
+        """
+        if not task_dir.is_dir() or not any(p.is_file() and p.stat().st_size > 0 for p in task_dir.glob("*.mp4")):
+            return []
+        e = EpisodeRow(
+            task=task,
+            episode=0,
+            env_id=0,
+            run_index=0,
+            success=False,
+            score=None,
+            reason="pending episode_results.jsonl",
+            duration=0.0,
+            episode_step=0,
+            instruction=self._task_instruction(task_dir),
+            instruction_type=None,
+            policy=None,
+        )
+        self._attach_media(task_dir, e, has_hdf5_eps=False)
+        return [e] if e.videos else []
+
+    @staticmethod
+    def _task_instruction(task_dir: Path) -> str:
+        env_cfg = task_dir / "env_cfg.json"
+        if env_cfg.exists():
+            try:
+                data = json.loads(env_cfg.read_text())
+                if isinstance(data, dict):
+                    return str(data.get("instruction") or "")
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                pass
+        return ""
 
     @staticmethod
     def _hdf5_has_episodes(path: Path) -> bool:

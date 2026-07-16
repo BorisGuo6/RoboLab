@@ -36,7 +36,7 @@ PING_TIMEOUT_SECS = 600
 
 # Connection safeguards
 CONNECT_TIMEOUT_SECS = 300
-RECV_TIMEOUT_SECS = 300
+RECV_TIMEOUT_SECS = 1200
 MAX_CONNECT_RETRIES = 5
 MAX_INFER_RETRIES = 3
 RETRY_BACKOFF_BASE_SECS = 2
@@ -195,11 +195,67 @@ class DreamZeroClient(InferenceClient):
 
     def _unpack_response(self, response) -> np.ndarray:
         if isinstance(response, dict):
-            response = response.get("actions", response)
+            response = self._extract_action_from_response_dict(response)
         chunk = np.asarray(response)
         if chunk.ndim == 1:
             chunk = chunk.reshape(1, -1)
         return chunk
+
+    @staticmethod
+    def _lookup_response_key(response: dict, *keys: str):
+        for key in keys:
+            if key in response:
+                return response[key]
+            bkey = key.encode("utf-8")
+            if bkey in response:
+                return response[bkey]
+        for raw_key, value in response.items():
+            text_key = raw_key.decode("utf-8", errors="ignore") if isinstance(raw_key, bytes) else str(raw_key)
+            if text_key in keys:
+                return value
+        return None
+
+    @classmethod
+    def _extract_action_from_response_dict(cls, response: dict) -> np.ndarray:
+        direct = cls._lookup_response_key(response, "actions", "action")
+        if direct is not None:
+            return np.asarray(direct)
+
+        joint = cls._lookup_response_key(
+            response,
+            "action.joint_position",
+            "action/joint_position",
+            "joint_position",
+        )
+        if joint is None:
+            raise ValueError(f"DreamZero response did not contain actions: keys={list(response.keys())}")
+
+        joint = np.asarray(joint)
+        if joint.ndim == 1:
+            joint = joint.reshape(1, -1)
+        if joint.shape[-1] == 8:
+            return joint
+
+        gripper = cls._lookup_response_key(
+            response,
+            "action.gripper_position",
+            "action/gripper_position",
+            "gripper_position",
+            "gripper",
+        )
+        if gripper is None:
+            gripper = np.zeros((joint.shape[0], 1), dtype=joint.dtype)
+        else:
+            gripper = np.asarray(gripper)
+            if gripper.ndim == 0:
+                gripper = np.full((joint.shape[0], 1), gripper, dtype=joint.dtype)
+            elif gripper.ndim == 1:
+                gripper = gripper.reshape(-1, 1)
+            if gripper.shape[0] == 1 and joint.shape[0] > 1:
+                gripper = np.repeat(gripper, joint.shape[0], axis=0)
+            gripper = gripper.astype(joint.dtype, copy=False)
+
+        return np.concatenate([joint, gripper], axis=-1)
 
     # ---- optional hooks -----------------------------------------------
 

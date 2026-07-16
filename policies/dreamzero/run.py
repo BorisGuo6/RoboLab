@@ -63,9 +63,18 @@ robolab.constants.ENABLE_SUBTASK_PROGRESS_CHECKING = args_cli.enable_subtask
 # 'right' and 'head' cam2 slots need the extra cameras attached at registration time;
 # 'black' and 'duplicate' work with the default WRIST_LEFT preset.
 if args_cli.cam2_source in ("right", "head"):
-    _register(task_dirs=args_cli.task_dirs, task=args_cli.task, cameras=WRIST_LEFT_RIGHT_HEAD)
+    _register(
+        task_dirs=args_cli.task_dirs,
+        task=args_cli.task,
+        cameras=WRIST_LEFT_RIGHT_HEAD,
+        include_viewport_camera=args_cli.video_mode in ("all", "viewport"),
+    )
 else:
-    _register(task_dirs=args_cli.task_dirs, task=args_cli.task)
+    _register(
+        task_dirs=args_cli.task_dirs,
+        task=args_cli.task,
+        include_viewport_camera=args_cli.video_mode in ("all", "viewport"),
+    )
 
 
 def make_client(args: argparse.Namespace) -> DreamZeroClient:
