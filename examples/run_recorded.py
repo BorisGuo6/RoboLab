@@ -77,7 +77,8 @@ from episodes import run_prerecorded_episode_hdf5 # noqa
 from robolab.core.environments.config import parse_env_cfg # noqa
 from robolab.core.replay import apply_recorded_env_cfg, load_recorded_env_cfg # noqa
 from robolab.core.environments.runtime import create_env, end_episode # noqa
-from robolab.registrations.droid.auto_env_registrations_jointpos import auto_register_droid_envs # noqa
+import sys as _sys; _sys.path.insert(0, "/home/a/frankaleap_robolab")
+from register_frankaleap_fruit import register_frankaleap_fruit_envs # noqa
 from robolab.core.environments.factory import get_envs # noqa
 from robolab.constants import get_timestamp # noqa
 from robolab.core.logging.results import dump_results_to_file, get_all_env_events, summarize_experiment_results # noqa
@@ -85,7 +86,7 @@ from robolab.core.logging.results import init_experiment, update_experiment_resu
 import robolab.constants # noqa
 
 # Run automatic factory generation before main
-auto_register_droid_envs()
+register_frankaleap_fruit_envs()
 
 robolab.constants.ENABLE_SUBTASK_PROGRESS_CHECKING = args_cli.enable_subtask
 robolab.constants.VERBOSE = True
